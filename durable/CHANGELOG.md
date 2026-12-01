@@ -4,6 +4,12 @@ All notable changes to this package. Versions follow [Semantic
 Versioning](https://semver.org); entries come from [Conventional
 Commits](https://www.conventionalcommits.org).
 
+## [2.2.1](https://github.com/wavezync/durable/compare/durable-v2.2.0...durable-v2.2.1) - 2026-12-01
+
+### Performance
+
+- A run writes its row once per step, not twice ([9faab91](https://github.com/wavezync/durable/commit/9faab91f7970e44401efa1fb9235840c20be3c7f))
+
 ## [2.2.0](https://github.com/wavezync/durable/compare/durable-v2.1.1...durable-v2.2.0) - 2026-11-26
 
 ### Features
