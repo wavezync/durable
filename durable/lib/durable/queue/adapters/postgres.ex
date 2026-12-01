@@ -124,14 +124,16 @@ defmodule Durable.Queue.Adapters.Postgres do
   # token and on the run having ended: a claim taken since the worker finished
   # isn't stomped, and a run still `running` keeps its lock, so the stale
   # sweep can find it. The executor clears the lock as it ends a run; this is
-  # for a row it left one on.
+  # for a row it left one on. A row with no lock isn't written: Postgres would
+  # copy the whole row to change nothing.
   #
   # Retried when the database is away for a moment, and reported if it stays
   # away: the lock then waits for the stale sweep.
   defp ack_with_retry(%Config{} = config, job_id, attempt, max_attempts, lock_token) do
     ended =
       from(w in still_claimed(job_id, lock_token),
-        where: w.status not in [:running, :compensating]
+        where: w.status not in [:running, :compensating],
+        where: not is_nil(w.locked_by) or not is_nil(w.locked_at)
       )
 
     case Repo.update_all(config, ended, set: [locked_by: nil, locked_at: nil]) do

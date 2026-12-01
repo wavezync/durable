@@ -55,6 +55,9 @@ defmodule Durable.Executor do
   # What 2.0.0 recorded for a key written as both an atom and a string. No
   # longer read: the next save drops it.
   @atom_twins "__atom_twins__"
+  # Process key for what a run has yet to write: its start time, and a
+  # finished step's result. They go with the run's next write (hold/2).
+  @unsaved :durable_unsaved
 
   @missing_code_retry_ms 30_000
   # As long as the scheduler gives a deploy to bring a schedule's code.
@@ -1082,6 +1085,9 @@ defmodule Durable.Executor do
   end
 
   defp execute_claimed(config, execution) do
+    # Left from an earlier pass over this run in this process, by a crash.
+    Process.delete({@unsaved, execution.id})
+
     with {:ok, workflow_def} <- definition_or_leave(config, execution),
          {:ok, execution} <- take_waiting_key(config, execution, workflow_def),
          resumed = execution.current_step != nil,
@@ -1529,19 +1535,17 @@ defmodule Durable.Executor do
     {:error, :superseded}
   end
 
+  # The claim made the run :running. Its first start time goes with its next
+  # write, the first step's, which lands before that step's body runs: a run
+  # with one has begun (`WorkflowExecution.keeping_worker/1`).
   defp mark_running(config, execution) do
-    started_at = execution.started_at || Clock.utc_now()
+    running =
+      if execution.started_at,
+        do: execution,
+        else: hold(execution, %{started_at: Clock.utc_now()})
 
-    case execution
-         |> WorkflowExecution.status_changeset(:running, %{started_at: started_at})
-         |> cas_update(config) do
-      {:ok, running} = ok ->
-        DurablePubSub.broadcast_workflow(config, :workflow_resumed, workflow_event(running))
-        ok
-
-      other ->
-        other
-    end
+    DurablePubSub.broadcast_workflow(config, :workflow_resumed, workflow_event(running))
+    {:ok, running}
   end
 
   # A run's deadline counts from when it's due to start, so a run scheduled for
@@ -2950,9 +2954,20 @@ defmodule Durable.Executor do
   # run is theirs and we must not overwrite their decision. `force: true`
   # makes even a no-change write hit the database, so the check always runs.
   defp cas_update(%Ecto.Changeset{} = changeset, config, opts \\ []) do
+    changeset = with_unsaved(changeset)
     guarded = %{changeset | filters: Map.merge(changeset.filters, cas_filters(changeset.data))}
 
-    case Repo.update(guarded, config, [stale_error_field: :status, force: true] ++ opts) do
+    written =
+      try do
+        Repo.update(guarded, config, [stale_error_field: :status, force: true] ++ opts)
+      after
+        # Written, or the run is someone else's now, or the database gave up
+        # on it: then the run goes back, and is loaded again as it is stored.
+        # The write that puts it back mustn't carry what was refused.
+        forget_unsaved(changeset.data)
+      end
+
+    case written do
       {:error, %Ecto.Changeset{errors: errors} = failed} ->
         if match?({_, [stale: true]}, errors[:status]),
           do: {:error, :superseded},
@@ -2962,6 +2977,28 @@ defmodule Durable.Executor do
         ok
     end
   end
+
+  # What a run holds back goes with its next write: one write a step, not two.
+  # A crash first loses nothing a reload can't find: the start time is set again,
+  # and a step's own row has its result (`finished_before_lost/5`).
+  # What the write sets itself wins.
+  defp hold(%WorkflowExecution{id: id} = execution, changes) do
+    Process.put({@unsaved, id}, Map.merge(Process.get({@unsaved, id}, %{}), changes))
+    struct!(execution, changes)
+  end
+
+  defp with_unsaved(%{data: %WorkflowExecution{id: id}} = changeset) do
+    unsaved = Map.drop(Process.get({@unsaved, id}, %{}), Map.keys(changeset.changes))
+
+    Enum.reduce(unsaved, changeset, fn {field, value}, cs ->
+      Ecto.Changeset.force_change(cs, field, value)
+    end)
+  end
+
+  defp with_unsaved(changeset), do: changeset
+
+  defp forget_unsaved(%WorkflowExecution{id: id}), do: Process.delete({@unsaved, id})
+  defp forget_unsaved(_row), do: nil
 
   # Inside the step loop there is nothing left to do once superseded, so
   # unwind straight to run_until_superseded/3.
@@ -3023,12 +3060,16 @@ defmodule Durable.Executor do
         else: Map.delete(engine_state, @done)
 
     # Forced: what the row holds is what this save worked out, whatever the
-    # struct in hand had.
+    # struct in hand had. A finished step's result goes with the run's next
+    # write: the next step's start, or the run's end.
     saved =
-      execution
-      |> Ecto.Changeset.change(context: merged)
-      |> Ecto.Changeset.force_change(:engine_state, engine_state)
-      |> cas_update!(config)
+      if done,
+        do: {:ok, hold(execution, %{context: merged, engine_state: engine_state})},
+        else:
+          execution
+          |> Ecto.Changeset.change(context: merged)
+          |> Ecto.Changeset.force_change(:engine_state, engine_state)
+          |> cas_update!(config)
 
     # The process's context is now the run's, until the next step begins: a
     # run that fails before then (its deadline, a branch's `on:`) hands its
